@@ -149,23 +149,110 @@ def restore_pred_to_native(pred_2d: np.ndarray, rec: Dict[str, Any], geom: Optio
     )
 
 
-def normalize_spacing(rec: Dict[str, Any], geom: Optional[Dict[str, Any]], default=(1.0, 1.0, 1.0)) -> Tuple[float, float, float]:
-    sp = try_get(rec, ["spacing", "spacing_xyz", "spacing_zyx"], None)
-    if sp is None and geom is not None:
-        sp = try_get(geom, ["spacing", "spacing_xyz", "spacing_zyx"], None)
-    if sp is None:
-        return tuple(map(float, default))
-    if isinstance(sp, dict):
-        if all(k in sp for k in ["z", "y", "x"]):
-            return (float(sp["z"]), float(sp["y"]), float(sp["x"]))
-        sp = try_get(sp, ["spacing_zyx", "spacing_xyz", "spacing"], default)
-    if isinstance(sp, (list, tuple)) and len(sp) == 3:
-        vals = [float(v) for v in sp]
-        if "spacing_zyx" in rec or (geom is not None and "spacing_zyx" in geom):
-            return (vals[0], vals[1], vals[2])
-        return (vals[2], vals[1], vals[0])
-    return tuple(map(float, default))
+def normalize_spacing(
+    rec: Dict[str, Any],
+    geom: Optional[Dict[str, Any]],
+    default=None,
+) -> Tuple[float, float, float]:
+    """
+    Return voxel spacing aligned with the reconstructed
+    NumPy volume axes (Z, Y, X).
 
+    Supported metadata fields:
+      spacing_zyx: already aligned with array axes
+      spacing_xyz: physical spacing in X, Y, Z order
+      spacing: legacy field, interpreted as X, Y, Z
+
+    Explicit spacing_zyx has the highest priority.
+    Missing spacing raises an error by default, because
+    HD95/ASSD cannot be reported in millimetres reliably
+    using an implicit spacing of (1, 1, 1).
+    """
+    rec = rec or {}
+    geom = geom or {}
+
+    def get_value(key: str):
+        if key in rec and rec[key] is not None:
+            return rec[key], "manifest"
+        if key in geom and geom[key] is not None:
+            return geom[key], "geometry"
+        return None, None
+
+    def parse_spacing(value, field_name: str, dict_order):
+        if isinstance(value, dict):
+            if not all(k in value for k in dict_order):
+                raise ValueError(
+                    f"{field_name} dict must contain keys "
+                    f"{dict_order}, got {value}"
+                )
+            vals = tuple(float(value[k]) for k in dict_order)
+
+        elif isinstance(value, (list, tuple)) and len(value) == 3:
+            vals = tuple(float(v) for v in value)
+
+        else:
+            raise ValueError(
+                f"{field_name} must contain exactly three "
+                f"values, got {value}"
+            )
+
+        if not all(v > 0 for v in vals):
+            raise ValueError(
+                f"{field_name} must contain positive values, "
+                f"got {vals}"
+            )
+
+        return vals
+
+    # 1. Explicit array-axis order: Z, Y, X
+    value, source = get_value("spacing_zyx")
+    if value is not None:
+        return parse_spacing(
+            value,
+            f"{source}.spacing_zyx",
+            ("z", "y", "x"),
+        )
+
+    # 2. Explicit physical-coordinate order: X, Y, Z
+    value, source = get_value("spacing_xyz")
+    if value is not None:
+        sx, sy, sz = parse_spacing(
+            value,
+            f"{source}.spacing_xyz",
+            ("x", "y", "z"),
+        )
+        return sz, sy, sx
+
+    # 3. Legacy field: explicitly interpreted as X, Y, Z
+    value, source = get_value("spacing")
+    if value is not None:
+        sx, sy, sz = parse_spacing(
+            value,
+            f"{source}.spacing",
+            ("x", "y", "z"),
+        )
+        return sz, sy, sx
+
+    if default is not None:
+        if not isinstance(default, (list, tuple)):
+            raise ValueError(
+                f"default spacing must be list/tuple, got {default}"
+            )
+
+        vals = tuple(float(v) for v in default)
+
+        if len(vals) != 3 or not all(v > 0 for v in vals):
+            raise ValueError(
+                f"Invalid default spacing: {default}"
+            )
+
+        return vals
+
+    raise ValueError(
+        "Spacing metadata is missing. Refusing to compute "
+        "HD95/ASSD in millimetres with implicit "
+        "spacing=(1,1,1)."
+    )
 
 def dice_binary(pred: np.ndarray, gt: np.ndarray, eps: float = 1e-7) -> float:
     pred = pred.astype(bool)
