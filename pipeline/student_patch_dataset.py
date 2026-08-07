@@ -120,6 +120,7 @@ class StudentPatchDataset(Dataset):
         split: str,
         crop_size: Tuple[int, int],
         dataset_name: Optional[str] = None,
+        crop_policy: str = "label_aware",
         fg_sample_prob: float = 0.5,
         min_valid_ratio_for_baseline: float = 0.10,
         min_fg_pixels: int = 16,
@@ -137,6 +138,20 @@ class StudentPatchDataset(Dataset):
         self.split = split
         self.crop_h, self.crop_w = crop_size
         self.dataset_name = dataset_name
+
+        allowed_crop_policies = {
+            "label_aware",
+            "full_image",
+        }
+
+        if crop_policy not in allowed_crop_policies:
+            raise ValueError(
+                f"Unsupported crop_policy={crop_policy}. "
+                f"Allowed values: {sorted(allowed_crop_policies)}"
+            )
+
+        self.crop_policy = str(crop_policy)
+
         self.fg_sample_prob = float(fg_sample_prob)
         self.min_valid_ratio_for_baseline = float(min_valid_ratio_for_baseline)
         self.min_fg_pixels = int(min_fg_pixels)
@@ -273,6 +288,49 @@ class StudentPatchDataset(Dataset):
 
     def _sample_train_patch(self, img: np.ndarray, mask: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         h, w = img.shape[:2]
+
+        # ----------------------------------------------------
+        # Student V2 protocol
+        # ----------------------------------------------------
+        # For datasets such as TG3K whose stored Student image
+        # already matches the planned training resolution,
+        # return the complete image directly.
+        #
+        # This explicitly disables:
+        #   1. pseudo-label-guided foreground crop selection;
+        #   2. random shifted crop coordinates;
+        #   3. crop padding;
+        #   4. valid-ratio-based resampling.
+        #
+        # Therefore Box-only and Idea1 receive exactly the same
+        # image region. The only difference is their supervision.
+        if self.crop_policy == "full_image":
+            expected_hw = (
+                self.crop_h,
+                self.crop_w,
+            )
+            image_hw = (h, w)
+            mask_hw = tuple(mask.shape[:2])
+
+            if image_hw != expected_hw:
+                raise ValueError(
+                    "crop_policy='full_image' requires the stored "
+                    "Student image to exactly match crop_size. "
+                    f"image={image_hw}, crop_size={expected_hw}"
+                )
+
+            if mask_hw != expected_hw:
+                raise ValueError(
+                    "crop_policy='full_image' requires the label "
+                    "to exactly match crop_size. "
+                    f"mask={mask_hw}, crop_size={expected_hw}"
+                )
+
+            return img, mask
+
+        # ----------------------------------------------------
+        # Frozen V1-compatible behavior
+        # ----------------------------------------------------
         fg_mask = self._get_fg_mask(mask)
 
         for _ in range(self.max_resample_trials):
@@ -357,6 +415,7 @@ def build_student_patch_dataset(
     mode: str,
     split: str,
     crop_size: Optional[Tuple[int, int]] = None,
+    crop_policy: str = "label_aware",
     fg_sample_prob: float = 0.5,
     min_valid_ratio_for_baseline: float = 0.10,
     test_resize: Optional[Tuple[int, int]] = None,
@@ -372,6 +431,7 @@ def build_student_patch_dataset(
         mode=mode,
         split=split,
         crop_size=crop_size,
+        crop_policy=crop_policy,
         fg_sample_prob=fg_sample_prob,
         min_valid_ratio_for_baseline=min_valid_ratio_for_baseline,
         test_resize=test_resize,

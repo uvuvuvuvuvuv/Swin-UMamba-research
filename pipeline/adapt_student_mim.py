@@ -555,29 +555,66 @@ def main() -> None:
             pd.DataFrame(history).to_csv(os.path.join(args.out_dir, "train_log.csv"), index=False)
             timer.set_outputs(epoch + 1)
 
-    if best_encoder_state is None:
-        best_encoder_state = clone_state_dict_cpu(encoder.state_dict())
-    encoder.load_state_dict(best_encoder_state, strict=True)
-
-    if best_recon_head_state is not None:
-        recon_head.load_state_dict(best_recon_head_state, strict=True)
-
+    # ---------------------------------------------------------
+    # Student V2 MIM protocol
+    # ---------------------------------------------------------
+    # No validation-set checkpoint selection is used.
+    #
+    # The encoder object here already contains the parameters
+    # from the FINAL MIM epoch. Therefore, do NOT reload the
+    # train-loss best state before downstream export.
+    #
+    # best.pth and best_train_loss are retained only for
+    # optimization-trajectory auditing.
     export_encoder_checkpoints(
         encoder=encoder,
         pretrained_ckpt=args.pretrained_ckpt,
-        adapted_encoder_path=os.path.join(args.out_dir, "adapted_encoder.pth"),
-        adapted_for_train_path=os.path.join(args.out_dir, "adapted_encoder_for_train.pth"),
+        adapted_encoder_path=os.path.join(
+            args.out_dir,
+            "adapted_encoder_last.pth",
+        ),
+        adapted_for_train_path=os.path.join(
+            args.out_dir,
+            "adapted_encoder_for_train_last.pth",
+        ),
     )
 
     summary = {
-        "best_epoch": int(best_epoch),
-        "best_train_loss": float(best_loss),
+        "protocol": "student_v2_mim_protocol",
+        "export_source": "last_epoch",
+        "last_epoch": int(args.epochs),
+        "best_epoch_for_audit_only": int(best_epoch),
+        "best_train_loss_for_audit_only": float(best_loss),
         "num_samples": int(len(dataset)),
+        "image_size": int(args.image_size),
+        "mask_ratio": float(args.mask_ratio),
+        "mask_patch_size": int(args.mask_patch_size),
+        "freeze_encoder_epochs": int(args.freeze_encoder_epochs),
+        "optimizer": "AdamW",
+        "learning_rate": float(args.lr),
+        "weight_decay": float(args.weight_decay),
+        "downstream_checkpoint": os.path.join(
+            args.out_dir,
+            "adapted_encoder_for_train_last.pth",
+        ),
     }
-    save_json(summary, os.path.join(args.out_dir, "adapt_summary.json"))
 
-    print(f"[DONE] best_epoch={best_epoch}, best_train_loss={best_loss:.6f}")
-    print(f"[DONE] saved: {os.path.join(args.out_dir, 'adapted_encoder_for_train.pth')}")
+    save_json(
+        summary,
+        os.path.join(
+            args.out_dir,
+            "adapt_summary.json",
+        ),
+    )
+
+    print(
+        f"[DONE] MIM final epoch={args.epochs}; "
+        f"best train-loss epoch for audit only={best_epoch}"
+    )
+    print(
+        "[DONE] downstream checkpoint: "
+        f"{os.path.join(args.out_dir, 'adapted_encoder_for_train_last.pth')}"
+    )
 
 
 if __name__ == "__main__":

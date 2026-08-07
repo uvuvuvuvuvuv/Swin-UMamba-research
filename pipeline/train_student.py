@@ -177,10 +177,20 @@ def build_loss(mode: str, device: torch.device) -> torch.nn.Module:
 
 
 def maybe_freeze_encoder(model: torch.nn.Module, freeze: bool) -> None:
-    if freeze:
-        model.freeze_encoder()
-    else:
-        model.unfreeze_encoder()
+    """
+    Student V2 protocol:
+    freeze/unfreeze the complete foundation-model encoder,
+    including patch embedding.
+    """
+    encoder = getattr(model, "vssm_encoder", None)
+    if encoder is None:
+        raise AttributeError(
+            "SwinUMambaD does not expose vssm_encoder."
+        )
+
+    trainable = not bool(freeze)
+    for parameter in encoder.parameters():
+        parameter.requires_grad = trainable
 
 
 def _resize_target_for_logits(target: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
@@ -190,16 +200,60 @@ def _resize_target_for_logits(target: torch.Tensor, logits: torch.Tensor) -> tor
     return target_rs.long()
 
 
-def compute_ds_loss(outputs, target, criterion):
+def compute_ds_loss(
+    outputs,
+    target,
+    criterion,
+    ds_num_outputs: int = 0,
+):
     if not isinstance(outputs, (list, tuple)):
         return criterion(outputs, target)
-    weights = [1.0 / (2 ** i) for i in range(len(outputs))]
-    s = sum(weights)
-    weights = [w / s for w in weights]
-    total = 0.0
-    for w, out in zip(weights, outputs):
-        target_i = _resize_target_for_logits(target, out)
-        total = total + w * criterion(out, target_i)
+
+    selected = list(outputs)
+    if len(selected) == 0:
+        raise RuntimeError("Empty deep-supervision outputs.")
+
+    # Highest spatial resolution first.
+    selected = sorted(
+        selected,
+        key=lambda x: int(x.shape[-2]) * int(x.shape[-1]),
+        reverse=True,
+    )
+
+    if ds_num_outputs > 0:
+        if len(selected) < ds_num_outputs:
+            raise RuntimeError(
+                f"Requested ds_num_outputs={ds_num_outputs}, "
+                f"but model returned {len(selected)} outputs."
+            )
+        selected = selected[:ds_num_outputs]
+
+    weights = [
+        1.0 / (2 ** i)
+        for i in range(len(selected))
+    ]
+    weight_sum = float(sum(weights))
+    weights = [
+        weight / weight_sum
+        for weight in weights
+    ]
+
+    total = torch.zeros(
+        (),
+        dtype=torch.float32,
+        device=target.device,
+    )
+
+    for weight, output in zip(weights, selected):
+        target_i = _resize_target_for_logits(
+            target,
+            output,
+        )
+        total = total + weight * criterion(
+            output,
+            target_i,
+        )
+
     return total
 
 
@@ -222,6 +276,7 @@ def train_one_epoch(
     device,
     amp,
     grad_clip,
+    ds_num_outputs,
 ) -> float:
     model.train()
     loss_meter = 0.0
@@ -235,7 +290,12 @@ def train_one_epoch(
         optimizer.zero_grad(set_to_none=True)
         with autocast(enabled=amp):
             outputs = model(images)
-            loss = compute_ds_loss(outputs, masks, criterion)
+            loss = compute_ds_loss(
+                outputs,
+                masks,
+                criterion,
+                ds_num_outputs=ds_num_outputs,
+            )
 
         scaler.scale(loss).backward()
         if grad_clip is not None and grad_clip > 0:
@@ -286,6 +346,28 @@ def main():
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--deep_supervision", action="store_true")
 
+    parser.add_argument(
+        "--ds_num_outputs",
+        type=int,
+        default=0,
+        help=(
+            "Number of highest-resolution deep-supervision "
+            "outputs used in the loss. "
+            "Student V2 uses 3; 0 keeps all outputs."
+        ),
+    )
+    parser.add_argument(
+        "--crop_policy",
+        type=str,
+        default="label_aware",
+        choices=["label_aware", "full_image"],
+        help=(
+            "label_aware keeps V1 sampling; "
+            "full_image disables pseudo-label-guided crop "
+            "and valid-ratio resampling."
+        ),
+    )
+
     parser.add_argument("--crop_h", type=int, default=None)
     parser.add_argument("--crop_w", type=int, default=None)
     parser.add_argument("--fg_sample_prob", type=float, default=0.5)
@@ -298,6 +380,16 @@ def main():
 
     args = parser.parse_args()
 
+
+    if args.ds_num_outputs < 0:
+
+        raise ValueError(
+
+            f"ds_num_outputs must be >= 0, "
+
+            f"got {args.ds_num_outputs}"
+
+        )
     # Keep frozen baseline default behavior, while allowing IdeaX experiments
     # to explicitly choose pseudo_student/<student_pseudo_name>.
     os.environ["STUDENT_PSEUDO_NAME"] = str(args.student_pseudo_name)
@@ -345,6 +437,7 @@ def main():
             mode=args.mode,
             split="train",
             crop_size=crop_size,
+            crop_policy=args.crop_policy,
             fg_sample_prob=args.fg_sample_prob,
             min_valid_ratio_for_baseline=args.min_valid_ratio_for_baseline,
         )
@@ -360,7 +453,12 @@ def main():
 
         num_classes = train_ds.num_classes
         print(f"[INFO] dataset={dataset_name}, mode={args.mode}")
-        print(f"[INFO] num_classes={num_classes}, crop_size={crop_size}")
+        print(
+            f"[INFO] num_classes={num_classes}, "
+            f"crop_size={crop_size}, "
+            f"crop_policy={args.crop_policy}, "
+            f"ds_num_outputs={args.ds_num_outputs}"
+        )
         print(f"[INFO] train_samples={len(train_ds)}")
 
         model = build_model(
@@ -434,6 +532,7 @@ def main():
                 device=device,
                 amp=amp,
                 grad_clip=args.grad_clip,
+                ds_num_outputs=args.ds_num_outputs,
             )
             scheduler.step()
 
