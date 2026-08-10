@@ -126,13 +126,37 @@ def main():
     amp = args.amp and (device.type == "cuda")
     dataset_name = infer_dataset_name(args.fold_root, args.dataset.strip() or None)
     fold_name = Path(args.fold_root).name
-    run_root = str(_PROJECT_ROOT / "work_dir" / args.mode / dataset_name / fold_name)
-    stage_name = f"infer_{args.mode}"
-    stage_time_path = os.path.join(run_root, f"stage_time_{stage_name}.json")
+    default_run_root = str(
+        _PROJECT_ROOT / "work_dir" / args.mode /
+        dataset_name / fold_name
+    )
+
     if len(args.out_dir) == 0:
-        args.out_dir = os.path.join(run_root, "pred_test_native")
+        run_root = default_run_root
+        args.out_dir = os.path.join(
+            run_root,
+            "pred_test_native",
+        )
+    else:
+        args.out_dir = os.path.abspath(args.out_dir)
+        run_root = str(
+            Path(args.out_dir).resolve().parent
+        )
+
+    ensure_dir(run_root)
     ensure_dir(args.out_dir)
-    student_out_dir = os.path.join(run_root, "pred_test_student") if args.save_student_space else ""
+
+    stage_name = f"infer_{args.mode}"
+    stage_time_path = os.path.join(
+        run_root,
+        f"stage_time_{stage_name}.json",
+    )
+
+    student_out_dir = (
+        os.path.join(run_root, "pred_test_student")
+        if args.save_student_space
+        else ""
+    )
     if args.save_student_space:
         ensure_dir(student_out_dir)
 
