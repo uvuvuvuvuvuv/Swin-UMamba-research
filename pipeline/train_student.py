@@ -29,6 +29,7 @@ from student_patch_dataset import build_student_patch_dataset
 from nnunetv2.nets.SwinUMambaD import SwinUMambaD, load_pretrained_ckpt
 from nnunetv2.training.loss.compound_losses import DC_and_CE_loss
 from nnunetv2.training.loss.dice import MemoryEfficientSoftDiceLoss
+from loss_ablation import build_loss_variant
 
 try:
     from dynamic_network_architectures.initialization.weight_init import init_last_bn_before_add_to_0
@@ -158,22 +159,16 @@ def build_model(
     return model
 
 
-def build_loss(mode: str, device: torch.device) -> torch.nn.Module:
-    ignore_label = 255 if mode == "baseline" else None
-    loss = DC_and_CE_loss(
-        soft_dice_kwargs={
-            "batch_dice": True,
-            "smooth": 1e-5,
-            "do_bg": False,
-            "ddp": False,
-        },
-        ce_kwargs={},
-        weight_ce=1.0,
-        weight_dice=1.0,
-        ignore_label=ignore_label,
-        dice_class=MemoryEfficientSoftDiceLoss,
+def build_loss(
+    mode: str,
+    device: torch.device,
+    loss_variant: str = "pce",
+) -> torch.nn.Module:
+    return build_loss_variant(
+        mode=mode,
+        device=device,
+        loss_variant=loss_variant,
     )
-    return loss.to(device)
 
 
 def maybe_freeze_encoder(model: torch.nn.Module, freeze: bool) -> None:
@@ -335,6 +330,17 @@ def main():
              "Default keeps frozen baseline behavior: pseudo_student/tri_train.",
     )
 
+    parser.add_argument(
+        "--loss_variant",
+        type=str,
+        default="pce",
+        choices=["pce", "dense_ce_bg"],
+        help=(
+            "Cross-entropy ablation. "
+            "pce: ignore label 255; "
+            "dense_ce_bg: map 255 to background for CE only."
+        ),
+    )
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--num_workers", type=int, default=4)
@@ -467,7 +473,12 @@ def main():
             deep_supervision=args.deep_supervision,
             pretrained_ckpt=args.pretrained_ckpt if args.pretrained_ckpt else None,
         ).to(device)
-        criterion = build_loss(args.mode, device)
+        criterion = build_loss(
+            args.mode,
+            device,
+            loss_variant=args.loss_variant,
+        )
+        print(f"[INFO] loss_variant={args.loss_variant}")
         optimizer = AdamW(
             model.parameters(), lr=args.lr, weight_decay=args.weight_decay,
             eps=1e-5, betas=(0.9, 0.999),
