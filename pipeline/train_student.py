@@ -390,8 +390,8 @@ def main():
             f"got {args.ds_num_outputs}"
 
         )
-    # Keep frozen baseline default behavior, while allowing IdeaX experiments
-    # to explicitly choose pseudo_student/<student_pseudo_name>.
+    # Keep the legacy baseline default while allowing experiments
+    # to explicitly select pseudo_student/<student_pseudo_name>.
     os.environ["STUDENT_PSEUDO_NAME"] = str(args.student_pseudo_name)
 
     set_seed(args.seed)
